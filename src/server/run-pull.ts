@@ -1,5 +1,15 @@
 import type { Application } from '@nocobase/server';
 
+interface SyncDump {
+  system?: Record<string, Record<string, unknown>[]>;
+  business?: Record<string, Record<string, unknown>[]>;
+}
+
+interface ApplicationPluginRow {
+  enabled?: boolean;
+  packageName: string;
+}
+
 export async function runSyncPull(app: Application, prodUrl: string, pullKey: string) {
   console.log(`[Sync] Fetching dump from ${prodUrl}...`);
   const baseUrl = prodUrl.replace(/\/$/, '');
@@ -13,11 +23,10 @@ export async function runSyncPull(app: Application, prodUrl: string, pullKey: st
   if (!response.ok)
     throw new Error(`Server responded with ${response.status}: ${await response.text()}`);
 
-  const dump = await response.json();
-  console.log(`[Sync] Received dump. Applying to local DB...`);
+  const dump = (await response.json()) as SyncDump;
 
   // 0.  user must enable manually
-  const plugins = dump.system?.applicationPlugins || [];
+  const plugins = (dump.system?.applicationPlugins || []) as unknown as ApplicationPluginRow[];
   const pluginsToBePulled = plugins.filter(plugin => plugin.enabled && !app.pm.has(plugin.packageName)).map(plugin => plugin.packageName);
   if (pluginsToBePulled.length > 0) {
     for (const packageName of pluginsToBePulled) {
@@ -33,7 +42,7 @@ export async function runSyncPull(app: Application, prodUrl: string, pullKey: st
 
   // Helper to process bulk inserts
   // do applicationPlugins first and exlude it from the loop
-  const insertCollection = async (tableName: string, rows: any[]) => {
+  const insertCollection = async (tableName: string, rows: Record<string, unknown>[]) => {
     if (!rows || rows.length === 0) return;
     console.log(`[Sync] Restoring table: ${tableName} (${rows.length} rows)`);
 
@@ -44,11 +53,12 @@ export async function runSyncPull(app: Application, prodUrl: string, pullKey: st
     // Truncate existing data safely
     await qi.bulkDelete(tableName, {});
 
-    let targetTableColumns: any = {};
+    let targetTableColumns: Record<string, unknown> = {};
     try {
       targetTableColumns = await qi.describeTable(tableName);
     } catch (e) {
-      console.warn(`[Sync] Could not describe table ${tableName}`, e.message);
+      const errMessage = e instanceof Error ? e.message : String(e);
+      console.warn(`[Sync] Could not describe table ${tableName}`, errMessage);
     }
     const hasCreatedAt = 'createdAt' in targetTableColumns;
     const hasUpdatedAt = 'updatedAt' in targetTableColumns;
@@ -86,20 +96,20 @@ export async function runSyncPull(app: Application, prodUrl: string, pullKey: st
   for (const [tableName, rows] of Object.entries(dump.system || {})) {
     if (tableName == 'applicationPlugins')
       continue
-    await insertCollection(tableName, rows as any[]);
+    await insertCollection(tableName, rows);
   }
 
   // 2. Trigger NocoBase Schema Evolution
   console.log(`[Sync] Reloading app to ingest new schema metadata...`);
   await app.reload();
-  await (app.db.getRepository('collections') as any).load();
+  await (app.db.getRepository('collections') as unknown as { load: () => Promise<void> }).load();
 
   console.log(`[Sync] Synchronizing physical database schema...`);
   await app.db.sync(); // Creates any missing tables or columns on the dev side
 
   // 3. Process Business Collections
   for (const [tableName, rows] of Object.entries(dump.business || {})) {
-    await insertCollection(tableName, rows as any[]);
+    await insertCollection(tableName, rows);
   }
 
   // set the highest ID as the nextval
@@ -130,13 +140,13 @@ export async function runSyncPull(app: Application, prodUrl: string, pullKey: st
       END $$;
   `)
 
-  // change the root password to be the pullkey
+  // Update the root user password to match the temporary pull credential
   const userRepo = app.db.getRepository('users');
   const user = await userRepo.findOne({ filterByTk: 1 });
   if (user) {
-    console.log('[Sync] changing root password to ', pullKey)
-    user.set('password', pullKey)
-    await user.save()
+    console.log('[Sync] Updating root user password to match temporary credential');
+    user.set('password', pullKey);
+    await user.save();
   }
 
   console.log('[Sync] Import completed successfully. Restarting server...');
